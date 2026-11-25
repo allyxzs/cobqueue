@@ -1,0 +1,26 @@
+services:
+  init:
+    build: .
+    image: cobqueue:local
+    command: ["init", "--db", "/data/cobqueue.db"]
+    volumes: ["queue-data:/data"]
+    restart: "no"
+  worker:
+    image: cobqueue:local
+    build: .
+    command: ["worker", "--db", "/data/cobqueue.db", "--queue", "default", "--watch"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes: ["queue-data:/data"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    init: true
+  cli:
+    image: cobqueue:local
+    build: .
+    profiles: ["tools"]
+    volumes: ["queue-data:/data"]
+    command: ["help"]
+volumes:
+  queue-data:

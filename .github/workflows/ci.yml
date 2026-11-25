@@ -1,0 +1,22 @@
+name: CobQueue CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test in Debian
+        run: docker build --target test -t cobqueue:test .
+      - name: Build runtime image
+        run: docker build -t cobqueue:ci .
+      - name: Smoke test and persistent volume
+        run: |
+          docker volume create cobqueue-ci
+          docker run --rm -v cobqueue-ci:/data cobqueue:ci init
+          docker run --rm -v cobqueue-ci:/data cobqueue:ci enqueue --items 25
+          docker run --rm -v cobqueue-ci:/data cobqueue:ci worker
+          docker run --rm -v cobqueue-ci:/data cobqueue:ci list | grep done
+      - name: Compose configuration
+        run: docker compose config --quiet

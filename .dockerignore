@@ -1,0 +1,6 @@
+.git
+build
+*.db*
+__pycache__
+*.zip
+docs
