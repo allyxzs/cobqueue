@@ -1,5 +1,6 @@
 """Black-box integration tests against the compiled COBOL executable."""
 import concurrent.futures
+import json
 import os
 from pathlib import Path
 import re
@@ -246,5 +247,161 @@ class QueueTests(unittest.TestCase):
         self.assertIn('default',self.runq('show','--id',job))
         for sql in ['delete from audit','update audit set detail=\'x\'']:
             with self.assertRaises(sqlite3.IntegrityError):self.sql(sql)
+
+
+    def test_queues_and_doctor(self):
+        self.add('--items',5)
+        self.add('--queue','financeiro','--items',7,'--delay',3600)
+        self.runq('worker','--drain')
+        out=self.runq('queues')
+        self.assertIn('default',out); self.assertIn('financeiro',out)
+        rows=json.loads(self.runq('queues','--format','json'))
+        by={r['queue']:r for r in rows}
+        self.assertEqual(by['default']['done'],1)
+        self.assertEqual(by['default']['processed'],5)
+        self.assertEqual(by['financeiro']['pending'],1)
+        self.assertIsNotNone(by['financeiro']['next_due_utc'])
+        self.assertIsNone(by['default']['next_due_utc'])
+        doc={r['metric']:r['value'] for r in
+             json.loads(self.runq('doctor','--format','json'))}
+        self.assertEqual(doc['integrity'],'ok')
+        self.assertEqual(doc['schema_version'],2)
+        self.assertEqual(doc['journal_mode'],'wal')
+        self.assertEqual(doc['jobs'],2)
+        self.assertEqual(doc['records'],5)
+        self.assertEqual(doc['expired_leases'],0)
+        self.assertIn('integrity',self.runq('doctor'))
+        # Expired lease is reported, not silently fixed by doctor.
+        self.sql("update jobs set status='running',token='t',"
+                 "lease_until=unixepoch()-10 where id=2")
+        doc={r['metric']:r['value'] for r in
+             json.loads(self.runq('doctor','--format','json'))}
+        self.assertEqual(doc['expired_leases'],1)
+
+    def test_json_format_escapes_and_types(self):
+        job=self.add('--name','a"b\\c','--items',3)
+        self.runq('worker')
+        rows=json.loads(self.runq('list','--format','json'))
+        self.assertEqual(rows[0]['name'],'a"b\\c')
+        self.assertEqual(rows[0]['id'],job)
+        self.assertEqual(rows[0]['progress'],'3/3')
+        shown=json.loads(self.runq('show','--id',job,'--format','json'))[0]
+        self.assertEqual(shown['result'],6)
+        self.assertIsNone(shown['dedup_key'])
+        self.assertIsNone(shown['lease_until_utc'])
+        hist=json.loads(self.runq('history','--id',job,'--format','json'))
+        self.assertEqual(hist[0]['event'],'enqueued')
+        stats=json.loads(self.runq('stats','--format','json'))
+        self.assertEqual(stats[0]['status'],'done')
+        self.assertEqual(json.loads(self.runq(
+            'list','--queue','vazia','--format','json')),[])
+
+    def test_list_status_limit_and_history_limit(self):
+        for i in range(3): self.add('--name',f'job{i}','--items',2)
+        self.add('--name','later','--delay',3600)
+        self.runq('worker','--drain')
+        done=self.runq('list','--status','done').strip().splitlines()
+        self.assertEqual(len(done),4)  # header + 3
+        self.assertNotIn('later','\n'.join(done))
+        limited=self.runq('list','--limit',2).strip().splitlines()
+        self.assertEqual(len(limited),3)
+        hist=self.runq('history','--id',1,'--limit',2).strip().splitlines()
+        self.assertEqual(len(hist),3)
+        full=self.runq('history','--id',1).strip().splitlines()
+        self.assertGreater(len(full),3)
+
+    def test_show_never_exposes_worker_token(self):
+        job=self.add('--items',20)
+        p=self.worker('--step-ms',200)
+        self.wait_for('select checkpoint from jobs',lambda r:r[0][0]>=1)
+        token=self.sql('select token from jobs')[0][0]
+        self.assertTrue(token)
+        out=self.runq('show','--id',job)
+        self.assertNotIn(token,out)
+        self.assertNotIn('token',out.splitlines()[0])
+        p.terminate(); p.wait(5)
+
+    def test_purge_retention_dry_run_and_queue_filter(self):
+        old=int(time.time())-40*86400
+        self.add('--items',3)                       # 1 done, will age
+        self.add('--queue','other','--items',2)     # 2 done, will age
+        self.add('--items',2,'--fail-until',20,'--max-attempts',1)  # 3 dead
+        self.add('--delay',3600)                    # 4 pending
+        self.runq('worker','--drain',code=3)  # job 3 dies on purpose
+        self.runq('worker','--queue','other','--drain')
+        self.assertEqual(self.sql('select status from jobs order by id'),
+                         [('done',),('done',),('dead',),('pending',)])
+        self.sql('update jobs set updated_at=? where id in (1,2,3,4)',(old,))
+        out=self.runq('purge','--older-than-days',30,'--dry-run')
+        self.assertIn('PURGE DRY-RUN jobs=2',out)
+        self.assertEqual(self.sql('select count(*) from jobs'),[(4,)])
+        # Queue filter purges only that queue.
+        out=self.runq('purge','--older-than-days',30,'--queue','default')
+        self.assertIn('PURGED jobs=1 records=3',out)
+        self.assertEqual(self.sql('select id,status from jobs order by id'),
+                         [(2,'done'),(3,'dead'),(4,'pending')])
+        self.assertEqual(self.sql(
+            'select count(*) from records where job_id=1'),[(0,)])
+        self.assertEqual(self.sql(
+            'select count(*) from audit where job_id=1'),[(0,)])
+        # Audit protection is back on after purge (flag rolled to 0).
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.sql('delete from audit')
+        self.assertEqual(self.sql(
+            "select value from maintenance where key='purge'"),[('0',)])
+        # Recent terminal jobs survive a 30-day purge.
+        self.sql('update jobs set updated_at=unixepoch() where id=2')
+        out=self.runq('purge','--older-than-days',30)
+        self.assertIn('PURGED jobs=0',out)
+        self.assertEqual(self.sql('select count(*) from jobs'),[(3,)])
+
+    def test_migration_v1_to_v2_preserves_data(self):
+        v1=Path(self.temp.name)/'v1.db'
+        schema=Path(__file__).resolve().parents[1].joinpath(
+            'tests','schema_v1.sql').read_text()
+        with sqlite3.connect(v1) as db:
+            db.executescript(schema)
+            db.execute("insert into jobs(queue,name,priority,run_at,"
+                       "max_attempts,retry_base,retry_delay,total,"
+                       "status,checkpoint,result,updated_at) values"
+                       "('default','antigo',50,0,3,5,5,4,'done',4,10,"
+                       "unixepoch()-40*86400)")
+            db.execute("insert into records values(1,1,1),(1,2,2),"
+                       "(1,3,3),(1,4,4)")
+            db.execute("insert into audit(job_id,event,attempt,"
+                       "checkpoint,actor,detail) values"
+                       "(1,'completed',1,4,'cli','legado')")
+        def runv1(*args,code=0):
+            p=subprocess.run([BIN,*map(str,args),'--db',str(v1)],
+                             text=True,capture_output=True,timeout=20)
+            self.assertEqual(p.returncode,code,(args,p.stdout,p.stderr))
+            return p.stdout
+        runv1('list',code=1)  # old schema refused until init migrates
+        out=runv1('init')
+        self.assertIn('migrado de v1 para v2',out)
+        with sqlite3.connect(v1) as db:
+            self.assertEqual(db.execute(
+                'pragma user_version').fetchone(),(2,))
+            self.assertEqual(db.execute(
+                'select name,status,result from jobs').fetchall(),
+                [('antigo','done',10)])
+            self.assertEqual(db.execute(
+                'select count(*) from records').fetchone(),(4,))
+        runv1('init')  # idempotent after migration
+        out=runv1('purge','--older-than-days',30)
+        self.assertIn('PURGED jobs=1 records=4 audit=1',out)
+
+    def test_new_option_validation(self):
+        for args in [('list','--format','xml'),('enqueue','--format','json'),
+                     ('list','--status','bogus'),('stats','--status','done'),
+                     ('list','--limit','0'),('list','--limit','100001'),
+                     ('purge','--older-than-days','3651'),
+                     ('purge','--older-than-days','-1'),
+                     ('queues','--queue','x'),('doctor','--queue','x'),
+                     ('worker','--dry-run'),('list','--dry-run'),
+                     ('purge','--limit','5')]:
+            with self.subTest(args=args):self.runq(*args,code=2)
+        p=subprocess.run([BIN,'version'],capture_output=True,text=True)
+        self.assertIn('0.2.0',p.stdout)
 
 if __name__ == '__main__':unittest.main()
