@@ -27,7 +27,7 @@ d.text((52,120),'CobQueue',font=font(94,bold=True),fill=INK)
 d.text((58,242),'Progresso persistente.',font=font(31),fill=INK)
 d.text((58,286),'Retomada previsível.',font=font(31),fill=INK)
 d.text((58,384),'COBOL  /  SQLite  /  Docker',font=font(21,mono=True),fill=MUTED)
-d.text((58,478),'v0.1.0     •     Filas com checkpoints e auditoria',font=font(18),fill=MUTED)
+d.text((58,478),'v0.2.0     •     Filas com checkpoints e auditoria',font=font(18),fill=MUTED)
 d.rounded_rectangle((845,95,1378,462),radius=24,fill=PANEL,outline=EDGE,width=2)
 d.text((875,123),'CHECKPOINT POR REGISTRO',font=font(19,bold=True),fill=TEAL)
 for i,(n,title,sub,color) in enumerate([('01','Reservar','Token exclusivo por execução',BLUE),('02','Processar','Resultado + progresso + auditoria',TEAL),('03','Retomar','Último checkpoint confirmado',GOLD)]):
@@ -51,7 +51,7 @@ def terminal(title,lines):
     for i,line in enumerate(lines):
         color=INK
         if line.startswith('$'):color=BLUE
-        elif line.startswith('DONE') or line.startswith('ENQUEUED'):color=TEAL
+        elif line.startswith(('DONE','ENQUEUED','PURGED')):color=TEAL
         elif line.startswith('FAILED'):color=GOLD
         elif line.startswith('#'):color=MUTED
         d.text((62,170+i*31),line,font=font(19,mono=True),fill=color)
@@ -91,6 +91,26 @@ with tempfile.TemporaryDirectory() as tmp:
     final=terminal('03 / Retomada a partir do checkpoint 3',lines)
     frames.append(final)
     final.save(OUT/'terminal.png',optimize=True)
+    run(['enqueue','--queue','financeiro','--name','conciliacao','--items','500','--delay','3600'])
+    queues=run(['queues'])
+    doctor=run(['doctor'])
+    obs=terminal('04 / Visão global e saúde do banco (0.2.0)',[
+      '$ cobqueue queues',*queues,'',
+      '$ cobqueue doctor',*doctor,'',
+      '# Todas as consultas também aceitam --format json.'])
+    frames.append(obs)
+    obs.save(OUT/'observability.png',optimize=True)
+    time.sleep(1.2)  # cutoff 0 needs updated_at < now
+    dry=run(['purge','--older-than-days','0','--dry-run'])
+    purged=run(['purge','--older-than-days','0'])
+    after=run(['queues'])
+    ret=terminal('05 / Retenção com dry-run (0.2.0)',[
+      '$ cobqueue purge --older-than-days 0 --dry-run',*dry,'',
+      '$ cobqueue purge --older-than-days 0',*purged,'',
+      '$ cobqueue queues',*after,'',
+      '# Só lotes done/cancelled antigos; dead aguarda intervenção.'])
+    frames.append(ret)
+    ret.save(OUT/'purge.png',optimize=True)
 (OUT/'demo-transcript.txt').write_text('\n'.join(transcript)+'\n')
-frames[0].save(OUT/'demo.gif',save_all=True,append_images=frames[1:],duration=[3300,4500,5500],loop=0,optimize=True)
-print('Generated cover.png, terminal.png, demo.gif and demo-transcript.txt')
+frames[0].save(OUT/'demo.gif',save_all=True,append_images=frames[1:],duration=[3300,4500,5500,5500,5500],loop=0,optimize=True)
+print('Generated cover.png, terminal.png, observability.png, purge.png, demo.gif and demo-transcript.txt')

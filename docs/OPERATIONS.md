@@ -57,6 +57,23 @@ Na restauração, feche todas as conexões, restaure em um diretório limpo, val
 
 ## Crescimento e manutenção
 
-O MVP não remove registros nem auditoria automaticamente. Monitore tamanho de disco, tarefas dead, checkpoint e atraso das filas. Planeje arquivamento antes de introduzir retenção; não desative as triggers de auditoria como rotina operacional. Um disco cheio causa erro e rollback, mas exige liberar espaço para que o trabalho possa continuar.
+Monitore com `cobqueue doctor` (integridade, leases expirados, dead,
+espera mais antiga) e `cobqueue queues` (todas as filas). Para conter o
+crescimento, rode a retenção periodicamente — por exemplo, via cron do
+sistema, sempre com um `--dry-run` de conferência antes de automatizar:
+
+```bash
+./build/cobqueue purge --older-than-days 30 --dry-run
+./build/cobqueue purge --older-than-days 30
+```
+
+O purge apaga apenas lotes `done`/`cancelled` antigos, com registros e
+auditoria, numa transação. Não há arquivamento: se o histórico importa,
+faça o backup consistente antes. Lotes `dead` nunca são apagados pelo
+purge. Não desative as triggers de auditoria como rotina operacional.
+Um disco cheio causa erro e rollback, mas exige liberar espaço para que
+o trabalho possa continuar. Bancos da 0.1.0 migram com um único
+`cobqueue init` (schema v1→v2, dados preservados); faça backup antes
+de migrar em produção.
 
 Mantenha relógio do host sincronizado e atualize SQLite por pacotes com correções do fornecedor. Saltos de relógio afetam agendamentos e leases. Não há criptografia, controle de usuários ou serviço de rede integrado.

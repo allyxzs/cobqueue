@@ -6,9 +6,13 @@
 
 **O lote pode parar. O progresso confirmado fica.**
 
-Filas persistentes · Agendamento · Prioridades · Retentativas · Checkpoints · Auditoria
+Filas persistentes · Agendamento · Prioridades · Retentativas · Checkpoints · Auditoria · Retenção
 
-`COBOL` &nbsp; `SQLite` &nbsp; `Docker` &nbsp; `v0.1.0` &nbsp; `MIT`
+[![CI](https://github.com/allyxzs/cobqueue/actions/workflows/ci.yml/badge.svg)](https://github.com/allyxzs/cobqueue/actions/workflows/ci.yml)
+[![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-blue.svg)](LICENSE)
+![Versão 0.2.0](https://img.shields.io/badge/vers%C3%A3o-0.2.0-teal.svg)
+![COBOL](https://img.shields.io/badge/COBOL-GnuCOBOL-navy.svg)
+![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57.svg)
 
 [Começar](#começar-com-docker) · [Demonstração](#veja-a-retomada) · [Comandos](docs/CLI.md) · [Arquitetura](docs/ARCHITECTURE.md)
 
@@ -39,6 +43,23 @@ O **CobQueue** mantém uma fila no SQLite, reserva cada lote para um worker e re
 
 Para reproduzir localmente: `make demo`. O script usa um banco temporário separado.
 
+### Novidades da 0.2.0
+
+![Visão global das filas e doctor](docs/assets/observability.png)
+
+![Retenção com dry-run antes de apagar](docs/assets/purge.png)
+
+```bash
+./build/cobqueue queues                    # todas as filas de uma vez
+./build/cobqueue doctor                    # integridade e saúde do banco
+./build/cobqueue list --status dead --format json
+./build/cobqueue purge --older-than-days 30 --dry-run   # só conta
+./build/cobqueue purge --older-than-days 30             # apaga de verdade
+```
+
+Banco criado pela 0.1.0? Rode `./build/cobqueue init` uma vez: o schema
+migra de v1 para v2 preservando lotes, registros e auditoria.
+
 ## O que está implementado
 
 | Recurso | Comportamento nesta versão |
@@ -52,7 +73,11 @@ Para reproduzir localmente: `make demo`. O script usa um banco temporário separ
 | Concorrência | Vários workers no mesmo host; reserva transacional e token por execução |
 | Idempotência de cadastro | `--key` impede duplicação dentro da mesma fila |
 | Auditoria | Cadastro, reserva, checkpoint, falha, retomada, conclusão e ações manuais |
-| Operação | Listagem, estatísticas, inspeção, cancelamento e retry manual |
+| Operação | Listagem com filtro/limite, estatísticas, inspeção sem token, cancelamento e retry manual |
+| Visão global | `queues` resume todas as filas; `doctor` checa integridade, leases e espera |
+| Saída JSON | `--format json` nas consultas, para scripts e monitoramento |
+| Retenção | `purge` apaga lotes terminais antigos (com `--dry-run`); `dead` fica para intervenção |
+| Migração | Schema v2; `init` migra bancos v1 preservando os dados |
 
 ## Começar com Docker
 
@@ -167,7 +192,7 @@ make test
 docker build --target test -t cobqueue:test .
 ```
 
-A suíte de **16 testes de integração** cobre:
+A suíte de **23 testes de integração** cobre:
 
 - Lote de 1.000 registros, soma final e integridade do banco.
 - Prioridades, desempate, isolamento de filas e agendamento real.
@@ -175,6 +200,8 @@ A suíte de **16 testes de integração** cobre:
 - Produtores concorrentes com a mesma chave e seis workers simultâneos.
 - Encerramento com `SIGKILL`, parada por `SIGTERM` e worker antigo retomado após perder o lease.
 - Cancelamento durante execução, parâmetros inválidos, SQL com apóstrofos e proteção da auditoria.
+- Migração v1→v2 com dados preservados, purge com dry-run/filtro de fila e proteção da auditoria restaurada.
+- JSON com escapes e tipos, filtros de listagem, `queues`/`doctor` e token fora do `show`.
 
 O workflow de CI compila, executa os testes, constrói a imagem final e verifica a persistência por volume. Consulte [o registro de validação desta entrega](docs/VALIDATION.md) para distinguir o que foi executado localmente do que está configurado para CI.
 
@@ -196,9 +223,9 @@ A política de processamento e o handler são escritos em COBOL. O adaptador C n
 
 O MVP foi projetado para um único host com disco local. SQLite serializa escritas; aumentar workers não garante ganho em tarefas limitadas por escrita. Cada registro gera um checkpoint e um evento, portanto bancos e histórico crescem com o volume processado.
 
-Não há interface web, autenticação, criptografia de dados, cluster distribuído, retenção automática ou auditoria criptograficamente inviolável. As triggers protegem a auditoria contra mudanças acidentais; quem controla o arquivo do banco pode alterar o schema. Permissões do sistema operacional delimitam o acesso.
+Não há interface web, autenticação, criptografia de dados, cluster distribuído, retenção agendada automática (o `purge` é manual ou via cron do sistema) ou auditoria criptograficamente inviolável. As triggers protegem a auditoria contra mudanças acidentais; quem controla o arquivo do banco pode alterar o schema. Permissões do sistema operacional delimitam o acesso.
 
-Evoluções possíveis: handlers de importação e conciliação, processamento por blocos, cron, exportação de métricas e retenção com arquivamento. Veja [como adaptar o handler](docs/ARCHITECTURE.md#adaptar-o-handler) e [como operar e fazer backup](docs/OPERATIONS.md).
+Evoluções possíveis: handlers de importação e conciliação, processamento por blocos, cron, exportação de métricas e arquivamento antes do purge. Veja [como adaptar o handler](docs/ARCHITECTURE.md#adaptar-o-handler) e [como operar e fazer backup](docs/OPERATIONS.md).
 
 ## Licença
 

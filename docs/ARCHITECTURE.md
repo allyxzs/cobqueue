@@ -63,8 +63,9 @@ O banco usa WAL, `synchronous=FULL`, foreign keys e busy timeout de 10 segundos.
 | jobs | Estado atual, prioridade, horário, tentativas, backoff, checkpoint, resultado, token e lease |
 | records | Resultado de cada item confirmado; chave composta evita duplicatas |
 | audit | Histórico ordenado, tentativa, checkpoint, ator e detalhe |
+| maintenance | Chaves internas; `purge=1` só existe dentro da transação de retenção |
 
-O schema tem versão 1 (`PRAGMA user_version`). `init` é idempotente, mas não é um mecanismo de migração de versões futuras. Schema desconhecido é rejeitado. As triggers da auditoria bloqueiam UPDATE e DELETE, não protegem contra um administrador que altere o banco diretamente.
+O schema tem versão 2 (`PRAGMA user_version`). `init` é idempotente e migra bancos v1 para v2 com `sql/migrate-v1-v2.sql`, preservando os dados; schema desconhecido ou mais novo é rejeitado, e os demais comandos recusam schema antigo até o `init` migrar. As triggers da auditoria bloqueiam UPDATE sempre e DELETE salvo quando a chave `maintenance.purge=1` — que o comando `purge` só liga dentro da própria transação, de modo que uma queda desfaz flag e exclusões juntas. Nada disso protege contra um administrador que altere o banco diretamente.
 
 ## Adaptar o handler
 

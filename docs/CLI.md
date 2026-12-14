@@ -10,7 +10,10 @@ Os nomes dos comandos são em inglês; mensagens e documentação estão em port
 
 | Comando | Operação |
 |---|---|
-| `init` | Cria schema versão 1, sem apagar dados existentes |
+| `init` | Cria schema versão 2 ou migra um banco v1, sem apagar dados |
+| `queues` | Resumo global de todas as filas por estado |
+| `doctor` | Integridade e saúde do banco; retorna 1 se a integridade falhar |
+| `purge` | Retenção: apaga lotes done/cancelled antigos (ver abaixo) |
 | `enqueue` | Cadastra um lote para o handler `CQSUM` |
 | `worker` | Recupera leases expirados da fila e tenta executar lotes |
 | `list` | Mostra os últimos 100 lotes da fila, por ID decrescente |
@@ -21,14 +24,17 @@ Os nomes dos comandos são em inglês; mensagens e documentação estão em port
 | `cancel --id N` | Cancela um lote pending, retry ou running |
 | `retry --id N` | Reabre um lote dead, conservando o checkpoint |
 
-IDs são globais ao banco. `show`, `history`, `cancel` e `retry` não recebem `--queue`. Todas as consultas com fila usam `default` quando `--queue` é omitida. Não há consulta de todas as filas na CLI; use SQL somente leitura para relatórios globais.
+IDs são globais ao banco. `show`, `history`, `cancel` e `retry` não recebem `--queue`. Consultas com fila usam `default` quando `--queue` é omitida; `queues` e `doctor` são globais e recusam `--queue`. Em `purge`, omitir `--queue` significa todas as filas.
 
 ## Opções gerais
 
 | Opção | Padrão | Limites |
 |---|---|---|
 | `--db PATH` | `cobqueue.db` | Até 500 bytes; diretório já existente |
-| `--queue NAME` | `default` | 1–48 bytes; em init, enqueue, worker, list, stats, recover |
+| `--queue NAME` | `default` | 1–48 bytes; em init, enqueue, worker, list, stats, recover, purge |
+| `--format table\|json` | `table` | Em list, stats, show, history, queues, doctor |
+| `--status ESTADO` | todos | Só em list: pending, running, retry, done, dead, cancelled |
+| `--limit N` | list: 100; history: sem limite | 1–100.000, em list e history |
 | `--id N` | obrigatório em comandos por ID | Inteiro decimal positivo, até 10 dígitos |
 
 `init --queue` é aceito por compatibilidade com comandos de fila, mas inicializa o banco inteiro. Textos são UTF-8; limites de campos são em bytes. Espaços no final são removidos; controles ASCII e `|` são rejeitados em nomes/chaves para preservar a saída tabular. Não há suporte a nomes com quebras de linha.
@@ -79,6 +85,29 @@ A pausa deve ser menor que o lease em milissegundos. Em uso real, deixe margem a
 Em `--drain` e `--watch`, uma falha não impede o processamento de outros lotes. Se houve qualquer falha durante a vida do worker, sua saída final será 3 mesmo que um retry posterior conclua. Logs são escritos em stdout; erros operacionais vão para stderr. `history` pode produzir muita saída em lotes grandes.
 
 `retry` abre um novo ciclo de tentativas, zera o contador do ciclo e restaura o backoff base. O evento `manual_retry` registra o contador anterior. A configuração de falha demonstrativa permanece igual; uma tarefa configurada para falhar em todas as tentativas continuará falhando até que a rotina seja corrigida.
+
+## Retenção (purge)
+
+```bash
+cobqueue purge --older-than-days 30 --dry-run   # conta, não apaga
+cobqueue purge --older-than-days 30             # todas as filas
+cobqueue purge --older-than-days 90 --queue financeiro
+```
+
+Apaga, numa única transação, lotes `done`/`cancelled` cujo
+`updated_at` é anterior ao corte, junto com seus `records` e eventos de
+auditoria. Lotes `dead`, `pending`, `retry` e `running` nunca são
+apagados pelo purge — `dead` aguarda intervenção humana. A saída é
+`PURGED jobs=N records=N audit=N` (ou `PURGE DRY-RUN ...`). Não há
+arquivamento prévio: faça backup antes se precisar do histórico. O
+DELETE da auditoria só é destravado pela chave `maintenance` dentro da
+própria transação do purge; fora dela, a auditoria continua append-only.
+
+`doctor` imprime métricas `metric|value`: integridade, versão do
+schema, journal, contagens, leases expirados, lotes dead e segundos da
+espera mais antiga. Ele só relata — não recupera leases nem corrige
+nada. Com `--format json`, todas as consultas emitem um array JSON de
+objetos (números sem aspas, NULL como `null`).
 
 ## Outra fila no Docker
 

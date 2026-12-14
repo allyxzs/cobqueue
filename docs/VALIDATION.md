@@ -1,3 +1,28 @@
+# Validação da entrega 0.2.0
+
+Data: 14/12/2026.
+
+## Executado
+
+- Compilação nativa com GnuCOBOL 3.1.2 e GCC neste ambiente (pacotes
+  Ubuntu extraídos localmente), sem avisos do código do projeto.
+- Suíte de 23 testes de integração aprovada (16 da 0.1.0 + 7 novos):
+  migração v1→v2 com o schema antigo versionado, purge com dry-run e
+  filtro de fila, proteção da auditoria restaurada após o purge, JSON
+  com escapes/tipos, filtros de listagem, `queues`/`doctor` e token
+  fora do `show`.
+- Demonstração regenerada de saída real: falha, retomada, `queues`,
+  `doctor` e purge com dry-run (`make assets`).
+
+## Preparado, mas não executado neste ambiente
+
+O build Docker/Compose e o smoke de volume continuam definidos no CI
+(`.github/workflows/ci.yml`); não foram executados localmente nesta
+rodada. A migração foi testada com banco v1 sintético, não com um banco
+de produção. Sem benchmark novo nem ensaio de queda de energia.
+
+---
+
 # Validação da entrega 0.1.0
 
 Data: 25/11/2026.
