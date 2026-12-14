@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(queue,status,priority DESC,run_at,id);
 CREATE INDEX IF NOT EXISTS jobs_expired ON jobs(status,lease_until);
+CREATE INDEX IF NOT EXISTS jobs_status_updated ON jobs(status,updated_at);
+CREATE TABLE IF NOT EXISTS maintenance (
+ key TEXT PRIMARY KEY,
+ value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS records (
  job_id INTEGER NOT NULL REFERENCES jobs(id),
  item INTEGER NOT NULL CHECK(item>0),
@@ -48,6 +53,8 @@ CREATE INDEX IF NOT EXISTS audit_job ON audit(job_id,id);
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
  BEGIN SELECT RAISE(ABORT,'audit is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+ WHEN NOT EXISTS (SELECT 1 FROM maintenance
+                  WHERE key='purge' AND value='1')
  BEGIN SELECT RAISE(ABORT,'audit is append-only'); END;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 COMMIT;

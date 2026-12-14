@@ -14,3 +14,6 @@ sleep 2
 q worker --drain
 q list
 q history --id 1
+q queues
+q doctor
+q purge --older-than-days 30 --dry-run

@@ -32,6 +32,7 @@ int cq_open(const char *path) {
 }
 int cq_exec(const char *sql) { return check(sqlite3_exec(db, sql, NULL, NULL, NULL)); }
 int cq_schema(void) { return cq_exec(schema_sql); }
+int cq_migrate(void) { return cq_exec(migrate_v1_v2_sql); }
 int cq_prepare(const char *sql) {
     sqlite3_finalize(stmt); stmt = NULL;
     return check(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL));
@@ -66,6 +67,41 @@ int cq_dump(void) {
         }
         putchar('\n');
     }
+    return rc == SQLITE_DONE ? 0 : check(rc);
+}
+static void json_string(const unsigned char *s) {
+    putchar('"');
+    for (; s && *s; ++s) {
+        unsigned char c = *s;
+        if (c == '"' || c == '\\') printf("\\%c", c);
+        else if (c == '\n') fputs("\\n", stdout);
+        else if (c == '\r') fputs("\\r", stdout);
+        else if (c == '\t') fputs("\\t", stdout);
+        else if (c < 0x20) printf("\\u%04x", c);
+        else putchar(c); /* UTF-8 bytes pass through unchanged. */
+    }
+    putchar('"');
+}
+int cq_dump_json(void) {
+    int rc, cols = sqlite3_column_count(stmt), first_row = 1;
+    putchar('[');
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        printf("%s{", first_row ? "" : ",");
+        first_row = 0;
+        for (int i = 0; i < cols; ++i) {
+            if (i) putchar(',');
+            json_string((const unsigned char *)sqlite3_column_name(stmt, i));
+            putchar(':');
+            int type = sqlite3_column_type(stmt, i);
+            const unsigned char *text = sqlite3_column_text(stmt, i);
+            if (type == SQLITE_NULL || !text) fputs("null", stdout);
+            else if (type == SQLITE_INTEGER || type == SQLITE_FLOAT)
+                fputs((const char *)text, stdout);
+            else json_string(text);
+        }
+        putchar('}');
+    }
+    puts("]");
     return rc == SQLITE_DONE ? 0 : check(rc);
 }
 int cq_pause(int milliseconds) {

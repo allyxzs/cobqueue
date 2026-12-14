@@ -4,7 +4,7 @@ CFLAGS ?= -O2 -Wall -Wextra -Werror -std=c11
 COBFLAGS ?= -free -Wall -O2
 .PHONY: all test clean demo assets
 all: build/cobqueue
-build/schema.h: sql/schema.sql scripts/embed-schema.py
+build/schema.h: sql/schema.sql sql/migrate-v1-v2.sql scripts/embed-schema.py
 	python3 scripts/embed-schema.py
 build/bridge.o: src/bridge.c build/schema.h
 	$(CC) $(CFLAGS) -Ibuild -c $< -o $@

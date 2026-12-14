@@ -29,6 +29,21 @@ working-storage section.
 01 found-job binary-char value 0.
 01 owned-job binary-char value 0.
 01 worker-failed binary-char value 0.
+01 doctor-failed binary-char value 0.
+01 dry-run-flag binary-char value 0.
+01 queue-set binary-char value 0.
+01 queue-all binary-long-long signed value 1.
+01 output-format pic x(8) value 'table'.
+01 status-filter pic x(16) value spaces.
+01 integrity-text pic x(64) value spaces.
+01 journal-text pic x(16) value spaces.
+01 purge-cond pic x(200) value
+  "status IN ('done','cancelled') AND updated_at<unixepoch()-:days*86400".
+01 limit-value binary-long-long signed value 0.
+01 purge-days binary-long-long signed value 30.
+01 purged-jobs binary-long-long signed value 0.
+01 purged-records binary-long-long signed value 0.
+01 purged-audit binary-long-long signed value 0.
 01 job-id binary-long-long signed value 0.
 01 priority-value binary-long-long signed value 50.
 01 delay-seconds binary-long-long signed value 0.
@@ -58,12 +73,13 @@ main.
         perform show-help stop run returning 0
     end-if
     if command-name = 'version' or '--version'
-        display 'CobQueue 0.1.0' stop run returning 0
+        display 'CobQueue 0.2.0' stop run returning 0
     end-if
     evaluate command-name
       when 'init' when 'enqueue' when 'worker' when 'list'
       when 'show' when 'history' when 'stats' when 'recover'
-      when 'cancel' when 'retry' continue
+      when 'cancel' when 'retry' when 'queues' when 'doctor'
+      when 'purge' continue
       when other move 'Comando desconhecido.' to detail-text
         perform usage-error
     end-evaluate
@@ -77,6 +93,13 @@ main.
                 perform usage-error
             end-if
             move arg(3:) to worker-mode
+        else if arg = '--dry-run'
+            if command-name not = 'purge'
+                move '--dry-run permitido apenas em purge.'
+                  to detail-text
+                perform usage-error
+            end-if
+            move 1 to dry-run-flag
         else
             move arg to option-name
             if arg-index >= arg-count
@@ -111,16 +134,21 @@ main.
       by reference schema-version returning rc
     perform finish-query
     if command-name = 'init'
-        if schema-version > 1
+        if schema-version > 2
             move 'Banco de uma versao mais nova.' to detail-text
             perform fatal-error
+        end-if
+        if schema-version = 1
+            call static 'cq_migrate' returning rc
+            perform check-rc
+            display 'Schema migrado de v1 para v2 (dados preservados).'
         end-if
         call static 'cq_schema' returning rc
         perform check-rc
         display 'Banco inicializado: ' trim(db-path)
     else
-        if schema-version not = 1
-            move 'Schema incompatível. Execute init em um banco novo.'
+        if schema-version not = 2
+            move 'Schema antigo/incompativel. Execute init p/ migrar.'
               to detail-text
             perform fatal-error
         end-if
@@ -135,10 +163,14 @@ main.
           when 'history' perform require-job perform history-job
           when 'cancel' perform require-job perform cancel-job
           when 'retry' perform require-job perform retry-job
+          when 'queues' perform queues-jobs
+          when 'doctor' perform doctor-db
+          when 'purge' perform purge-jobs
         end-evaluate
     end-if
     call static 'cq_close' returning rc
     perform check-rc
+    if doctor-failed = 1 stop run returning 1 end-if
     if worker-failed = 1 stop run returning 3 end-if
     stop run returning 0.
 
@@ -149,15 +181,32 @@ parse-option.
         move arg to db-path
       when '--queue'
         if command-name = 'show' or 'history' or 'cancel' or 'retry'
+          or 'queues' or 'doctor'
             perform bad-option end-if
         if length(trim(arg)) = 0 or > 48 perform bad-value end-if
         perform safe-text move arg to queue-name
+        move 1 to queue-set move 0 to queue-all
       when '--name' when '--key'
         if command-name not = 'enqueue' perform bad-option end-if
         if length(trim(arg)) = 0 or > 80 perform bad-value end-if
         perform safe-text
         if option-name = '--name' move arg to job-name
         else move arg to dedup-key end-if
+      when '--format'
+        if command-name not = 'list' and not = 'stats'
+          and not = 'show' and not = 'history'
+          and not = 'queues' and not = 'doctor'
+            perform bad-option end-if
+        if arg not = 'table' and not = 'json' perform bad-value end-if
+        move arg to output-format
+      when '--status'
+        if command-name not = 'list' perform bad-option end-if
+        evaluate trim(arg)
+          when 'pending' when 'running' when 'retry'
+          when 'done' when 'dead' when 'cancelled' continue
+          when other perform bad-value
+        end-evaluate
+        move arg to status-filter
       when other
         if length(trim(arg)) = 0 or > 10 perform bad-value end-if
         if function test-numval(trim(arg)) not = 0
@@ -183,6 +232,15 @@ parse-option.
                 if n > 60000 perform bad-value end-if
                 move n to step-ms
             end-if
+          when '--limit'
+            if command-name not = 'list' and not = 'history'
+                perform bad-option end-if
+            if n < 1 or > 100000 perform bad-value end-if
+            move n to limit-value
+          when '--older-than-days'
+            if command-name not = 'purge' perform bad-option end-if
+            if n > 3650 perform bad-value end-if
+            move n to purge-days
           when other
             if command-name not = 'enqueue' perform bad-option end-if
             evaluate option-name
@@ -316,6 +374,28 @@ bind-parameters.
     perform check-rc
     call static 'cq_int' using by reference z':result'
       by reference new-result returning rc
+    perform check-rc
+    call static 'cq_text' using by reference z':status'
+      by reference concatenate(trim(status-filter), x'00') returning rc
+    perform check-rc
+    call static 'cq_int' using by reference z':limit'
+      by reference limit-value returning rc
+    perform check-rc
+    call static 'cq_int' using by reference z':days'
+      by reference purge-days returning rc
+    perform check-rc
+    call static 'cq_int' using by reference z':queue_all'
+      by reference queue-all returning rc
+    perform check-rc
+    call static 'cq_int' using by reference z':schema'
+      by reference schema-version returning rc
+    perform check-rc
+    call static 'cq_text' using by reference z':integrity'
+      by reference concatenate(trim(integrity-text), x'00')
+      returning rc
+    perform check-rc
+    call static 'cq_text' using by reference z':journal'
+      by reference concatenate(trim(journal-text), x'00') returning rc
     perform check-rc.
 step-query.
     call static 'cq_step' returning rc
@@ -333,7 +413,11 @@ execute-query.
     perform finish-query.
 dump-query.
     perform prepare-query
-    call static 'cq_dump' returning rc
+    if output-format = 'json'
+        call static 'cq_dump_json' returning rc
+    else
+        call static 'cq_dump' returning rc
+    end-if
     perform check-rc perform finish-query.
 begin-tx.
     call static 'cq_exec' using by reference z'BEGIN IMMEDIATE'
@@ -596,16 +680,124 @@ list-jobs.
       "SELECT id,name,status,priority,attempts,",
       "checkpoint||'/'||total AS progress,",
       "datetime(run_at,'unixepoch') AS due_utc ",
-      "FROM jobs WHERE queue=:queue ORDER BY id DESC LIMIT 100")
+      "FROM jobs WHERE queue=:queue ",
+      "AND (:status='' OR status=:status) ORDER BY id DESC ",
+      "LIMIT CASE WHEN :limit>0 THEN :limit ELSE 100 END")
       to sql-text perform dump-query.
 show-job.
-    move "SELECT * FROM jobs WHERE id=:id" to sql-text
+    *> Explicit columns: the worker token never leaves the database.
+    move concatenate(
+      "SELECT id,queue,name,dedup_key,priority,status,",
+      "datetime(run_at,'unixepoch') AS run_at_utc,attempts,",
+      "max_attempts,retry_base,retry_delay,total,checkpoint,result,",
+      "fail_until,fail_at,",
+      "datetime(lease_until,'unixepoch') AS lease_until_utc,",
+      "last_error,datetime(created_at,'unixepoch') AS created_utc,",
+      "datetime(updated_at,'unixepoch') AS updated_utc ",
+      "FROM jobs WHERE id=:id") to sql-text
     perform dump-query.
 history-job.
     move concatenate("SELECT id,event,attempt,checkpoint,actor,detail,",
       "datetime(created_at,'unixepoch') AS utc FROM audit ",
-      "WHERE job_id=:id ORDER BY id") to sql-text
+      "WHERE job_id=:id ORDER BY id ",
+      "LIMIT CASE WHEN :limit>0 THEN :limit ELSE -1 END") to sql-text
     perform dump-query.
+queues-jobs.
+    move concatenate(
+      "SELECT queue,count(*) AS jobs,",
+      "sum(status='pending') AS pending,",
+      "sum(status='running') AS running,",
+      "sum(status='retry') AS retry,sum(status='done') AS done,",
+      "sum(status='dead') AS dead,",
+      "sum(status='cancelled') AS cancelled,",
+      "sum(checkpoint) AS processed,sum(total) AS total,",
+      "datetime(min(CASE WHEN status IN ('pending','retry') ",
+      "THEN run_at END),'unixepoch') AS next_due_utc ",
+      "FROM jobs GROUP BY queue ORDER BY queue") to sql-text
+    perform dump-query.
+doctor-db.
+    move "PRAGMA integrity_check" to sql-text
+    perform prepare-query perform step-query
+    call static 'cq_string' using by value 0
+      by reference integrity-text by value 64 returning rc
+    perform finish-query
+    move "PRAGMA journal_mode" to sql-text
+    perform prepare-query perform step-query
+    call static 'cq_string' using by value 0
+      by reference journal-text by value 16 returning rc
+    perform finish-query
+    if trim(integrity-text) not = 'ok' move 1 to doctor-failed end-if
+    move concatenate(
+      "SELECT 'integrity' AS metric,:integrity AS value ",
+      "UNION ALL SELECT 'schema_version',:schema ",
+      "UNION ALL SELECT 'journal_mode',:journal ",
+      "UNION ALL SELECT 'jobs',(SELECT count(*) FROM jobs) ",
+      "UNION ALL SELECT 'records',(SELECT count(*) FROM records) ",
+      "UNION ALL SELECT 'audit_events',(SELECT count(*) FROM audit) ",
+      "UNION ALL SELECT 'expired_leases',(SELECT count(*) FROM jobs ",
+      "WHERE status='running' AND lease_until<=unixepoch()) ",
+      "UNION ALL SELECT 'dead_jobs',(SELECT count(*) FROM jobs ",
+      "WHERE status='dead') ",
+      "UNION ALL SELECT 'oldest_waiting_seconds',",
+      "coalesce((SELECT unixepoch()-min(created_at) FROM jobs ",
+      "WHERE status IN ('pending','retry')),0)") to sql-text
+    perform dump-query.
+purge-jobs.
+    *> Retention: only terminal done/cancelled jobs older than the
+    *> cutoff; dead jobs stay for human intervention. The audit
+    *> DELETE is unlocked by the maintenance flag inside this same
+    *> transaction, so a crash rolls the flag back with the deletes.
+    perform begin-tx
+    move concatenate(
+      "SELECT (SELECT count(*) FROM jobs WHERE ", trim(purge-cond),
+      " AND (:queue_all=1 OR queue=:queue)),",
+      "(SELECT count(*) FROM records WHERE job_id IN ",
+      "(SELECT id FROM jobs WHERE ", trim(purge-cond),
+      " AND (:queue_all=1 OR queue=:queue))),",
+      "(SELECT count(*) FROM audit WHERE job_id IN ",
+      "(SELECT id FROM jobs WHERE ", trim(purge-cond),
+      " AND (:queue_all=1 OR queue=:queue)))") to sql-text
+    perform prepare-query perform step-query
+    call static 'cq_number' using by value 0
+      by reference purged-jobs returning rc
+    call static 'cq_number' using by value 1
+      by reference purged-records returning rc
+    call static 'cq_number' using by value 2
+      by reference purged-audit returning rc
+    perform finish-query
+    if dry-run-flag = 1
+        perform rollback-tx
+        display 'PURGE DRY-RUN' with no advancing
+    else
+        move concatenate(
+          "INSERT INTO maintenance(key,value) VALUES('purge','1') ",
+          "ON CONFLICT(key) DO UPDATE SET value='1'") to sql-text
+        perform execute-query
+        move concatenate(
+          "DELETE FROM audit WHERE job_id IN ",
+          "(SELECT id FROM jobs WHERE ", trim(purge-cond),
+          " AND (:queue_all=1 OR queue=:queue))") to sql-text
+        perform execute-query
+        move concatenate(
+          "DELETE FROM records WHERE job_id IN ",
+          "(SELECT id FROM jobs WHERE ", trim(purge-cond),
+          " AND (:queue_all=1 OR queue=:queue))") to sql-text
+        perform execute-query
+        move concatenate(
+          "DELETE FROM jobs WHERE ", trim(purge-cond),
+          " AND (:queue_all=1 OR queue=:queue)") to sql-text
+        perform execute-query
+        move "UPDATE maintenance SET value='0' WHERE key='purge'"
+          to sql-text
+        perform execute-query perform commit-tx
+        display 'PURGED' with no advancing
+    end-if
+    move purged-jobs to printed-number
+    display ' jobs=' trim(printed-number) with no advancing
+    move purged-records to printed-number
+    display ' records=' trim(printed-number) with no advancing
+    move purged-audit to printed-number
+    display ' audit=' trim(printed-number).
 stats-jobs.
     move concatenate("SELECT queue,status,count(*) AS jobs,",
       'sum(checkpoint) AS processed,sum(total) AS total ',
@@ -646,13 +838,18 @@ invalid-transition.
     stop run returning 4.
 
 show-help.
-    display 'CobQueue 0.1.0 | COBOL + SQLite'
+    display 'CobQueue 0.2.0 | COBOL + SQLite'
     display 'Uso: cobqueue COMANDO [opcoes]'
     display '  init                         Inicializa o banco'
     display '  enqueue                      Cadastra um lote de soma 1..N'
     display '  worker [--once|--drain|--watch] Processa lotes prontos'
     display '  list | stats | recover       Consulta ou recupera uma fila'
+    display '  queues | doctor              Visao global e saude do banco'
+    display '  purge [--dry-run]            Retencao de lotes terminais'
     display '  show | history | cancel | retry --id N'
+    display '  --format table|json          Saida das consultas'
+    display '  list: --status ESTADO --limit N; history: --limit N'
+    display '  purge: --older-than-days N (padrao 30) [--queue NOME]'
     display '  --db PATH                    Banco (padrao: cobqueue.db)'
     display '  --queue NAME                 Fila (padrao: default)'
     display 'Enqueue:'
